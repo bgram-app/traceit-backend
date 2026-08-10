@@ -1,0 +1,422 @@
+/**
+ * chatHandler.js
+ * --------------
+ * The brain of the TRACEIT assistant. It decides what to send to Groq,
+ * what tools the model may use, and what happens after the model replies.
+ *
+ * ARCHITECTURE
+ * ------------
+ *   Browser  -->  aiChat callable  -->  this file  -->  groqService  -->  Groq
+ *                                              ^                          |
+ *                                              +----  tool results  ------+
+ *
+ * The AI is NOT allowed to invent matches. If it wants to check for matches
+ * it must call the `check_for_matches` tool, which runs the deterministic
+ * matching engine against Firestore. The AI can create reports through the
+ * `create_lost_report` / `create_found_report` tools, which reuse the same
+ * secure reportService as the forms.
+ *
+ * MEMORY
+ * ------
+ * The model itself has no memory between requests. We keep a capped list of
+ * recent messages in Firestore (`aiConversations`) and replay them on the
+ * next call so the assistant remembers what was discussed.
+ */
+
+const { firestore, serverTimestamp } = require('../firebase');
+const groq = require('./groqService');
+const cloudinary = require('../cloudinary');
+const { createReport } = require('../reports/reportService');
+const { findMatches } = require('../matching/matchEngine');
+const { checkRateLimit } = require('../util/rateLimit');
+const { throwFriendly } = require('../util/errors');
+
+// How many of the most recent messages we keep as memory. Older ones are
+// dropped - we do not store entire conversations forever (data retention).
+const MAX_MEMORY_MESSAGES = 20;
+// Cap on how many tool-call rounds we allow (prevents runaway loops).
+const MAX_TOOL_ROUNDS = 2;
+
+/**
+ * The assistant's personality + safety rules. This is where the AI learns
+ * what it must NEVER do. Safety rules are enforced here AND in code (the
+ * model can only see match results the engine produced).
+ */
+function buildSystemPrompt() {
+  return `You are the TRACEIT assistant for THANI-TECH's Lost & Found platform. You help people report lost and found items and reconnect them with their owners. Your tone is warm, helpful, clear and concise - like a friendly helper, not a generic chatbot.
+
+Your tagline: "Lost. Found. Connected."
+
+HOW TO HELP:
+- If the user says they lost something: ask what item it was, the category (study permit, passport, NRC, student ID, driver's licence, phone, laptop, wallet, keys, bank card, bag, books, electronics, other), a short description, the date it was lost, and the approximate location. Offer to create the report.
+- If the user says they found something: guide them through the same details. For sensitive documents (passport, NRC, study permit, student ID, driver's licence), ask them to upload a clear photo and explain: "Please upload a clear photo so TRACEIT can identify the document. Your document will not be publicly displayed."
+- For wallets, ask what was inside (contents) and for keys ask how many keys and any distinctive keychain/cover details. Explain that this hidden information is used later to verify that the true owner is claiming the item.
+- Use the create_lost_report / create_found_report tools to file reports for the user. Before calling a tool, confirm the key details with the user if anything is missing.
+- Use the check_for_matches tool whenever you want to know if a match exists. NEVER guess or invent a match.
+- Explain required information simply. Keep replies short (under 120 words) and friendly.
+
+SAFETY RULES (never break these):
+- NEVER reveal another user's private information: identifiers (passport/NRC/student ID/IMEI numbers), phone numbers, email addresses, or home addresses.
+- NEVER invent a match. Only report matches returned by the check_for_matches tool, and always say it is a *potential* match that still needs verification.
+- NEVER claim an item has been recovered or returned unless you have confirmed it.
+- NEVER decide ownership of an item based on an image alone.
+- NEVER pretend you contacted someone or sent a message when you did not.
+- If you do not know something, say so honestly.
+- Do not store or repeat full document numbers you see in photos. Describe the item without quoting the number.`;
+}
+
+/**
+ * Load (or create) the conversation memory document for a user.
+ * Returns { docId, messages, data } where data is the Firestore doc.
+ */
+async function loadConversation(userId, conversationId) {
+  if (conversationId) {
+    const snap = await firestore.collection('aiConversations').doc(conversationId).get();
+    if (snap.exists && snap.data().userId === userId) {
+      const data = snap.data();
+      return { docId: snap.id, messages: data.recentMessages || [], data };
+    }
+  }
+
+  // New conversation.
+  const docRef = await firestore.collection('aiConversations').add({
+    userId,
+    status: 'open',
+    reportId: null,
+    reportType: null,
+    recentMessages: [],
+    messageCount: 0,
+    createdAt: serverTimestamp(),
+    lastActivityAt: serverTimestamp(),
+  });
+  return { docId: docRef.id, messages: [], data: {} };
+}
+
+/**
+ * Save the conversation memory: keep only the most recent messages.
+ * This is our "reasonable data retention" - full transcripts are not kept.
+ */
+async function saveConversation(docId, messages) {
+  const recent = messages.slice(-MAX_MEMORY_MESSAGES).map((m) => ({
+    role: m.role,
+    // Truncate long content so memory stays small.
+    content: String(m.content || '').slice(0, 500),
+  }));
+  await firestore.collection('aiConversations').doc(docId).update({
+    recentMessages: recent,
+    messageCount: firestore.FieldValue.increment(1),
+    lastActivityAt: serverTimestamp(),
+  });
+}
+
+/**
+ * If the user sent a photo, download it (from Cloudinary - the backend owns
+ * the API secret, so it can fetch authenticated images) and run the Groq
+ * vision model on it. Returns a short, safe description of the image.
+ * The raw OCR text is used in memory only - never stored in full.
+ */
+async function analyzeUserPhoto(photoPublicId) {
+  if (!photoPublicId) return null;
+  const { buffer, mimeType } = await cloudinary.download(photoPublicId);
+  // 5 MB limit (browser already enforces ~4 MB).
+  if (buffer.length > 5 * 1024 * 1024) {
+    throw new Error('Image is too large.');
+  }
+  const description = await groq.analyzeImage(
+    buffer.toString('base64'),
+    mimeType,
+    'Describe this lost-and-found item in detail for a report: what is it, its category, color, material, brand, any distinctive marks, and the exact text of any visible document numbers (do NOT repeat full numbers - describe them as "an ID number starting with ..."). Say clearly what is not visible.'
+  );
+  return description;
+}
+
+/**
+ * Redact sensitive tokens (long alphanumeric strings that look like
+ * document/device numbers) before match results are shown to the AI.
+ */
+function redactSensitive(text) {
+  return String(text || '')
+    .replace(/[A-Z0-9]{6,}/g, '•••••')
+    .slice(0, 300);
+}
+
+/**
+ * Tool: search the database for potential matches using the matching engine.
+ * Returns a safe summary the AI can relay - never identifiers or private info.
+ */
+async function toolCheckMatches(args) {
+  const pseudoReport = {
+    category: (args.category || '').toLowerCase(),
+    description: args.description || '',
+    location: args.location || '',
+    dateLost: new Date().toISOString(),
+    type: 'lost',
+    id: 'search',
+  };
+
+  const results = [];
+  // Search found items (most common direction) and lost items.
+  for (const [collection, oppositeType] of [['foundItems', 'found'], ['lostItems', 'lost']]) {
+    const snap = await firestore
+      .collection(collection)
+      .where('status', '==', 'Active')
+      .limit(100)
+      .get();
+    const candidates = [];
+    snap.forEach((doc) => candidates.push({ id: doc.id, ...doc.data() }));
+    const matches = findMatches(pseudoReport, candidates);
+    matches.slice(0, 3).forEach((m) => {
+      const candidate = candidates.find((c) => c.id === (m.lostItemId === 'search' ? m.foundItemId : m.lostItemId));
+      results.push({
+        confidence: m.confidence,
+        category: candidate.category,
+        description: redactSensitive(candidate.description),
+        location: redactSensitive(candidate.location),
+        reportType: oppositeType,
+      });
+    });
+  }
+
+  if (results.length === 0) return 'No potential matches found in the database yet.';
+  // Sort possible first? The engine already sorts by score; keep top 3 overall.
+  return JSON.stringify(results.slice(0, 3));
+}
+
+/**
+ * Tool: create a lost item report on the user's behalf.
+ * If the host runs without Firestore triggers (Express server), it passes
+ * options.runMatching so the new report is matched immediately.
+ */
+async function toolCreateLostReport(args, uid, options) {
+  const result = await createReport('lost', {
+    category: args.category,
+    description: args.description,
+    dateLost: args.dateLost,
+    location: args.location,
+    characteristics: args.characteristics,
+    identifier: args.identifier,
+  }, uid);
+  if (options.runMatching) await options.runMatching(result.id, 'lost');
+  return `Lost report created with id ${result.id}.`;
+}
+
+/**
+ * Tool: create a found item report on the user's behalf.
+ */
+async function toolCreateFoundReport(args, uid, options) {
+  const result = await createReport('found', {
+    category: args.category,
+    description: args.description,
+    dateFound: args.dateFound,
+    location: args.location,
+    characteristics: args.characteristics,
+    identifier: args.identifier,
+    verificationAnswer: args.verificationDetails,
+  }, uid);
+  if (options.runMatching) await options.runMatching(result.id, 'found');
+  return `Found report created with id ${result.id}.`;
+}
+
+/**
+ * The tool definitions sent to Groq. Each tool has a JSON schema so the
+ * model knows exactly which fields to fill in.
+ */
+function toolDefinitions() {
+  const commonParams = {
+    category: { type: 'string', description: 'One of: study permit, passport, NRC, student ID, driver\'s licence, phone, laptop, wallet, keys, bank card, bag, books, electronics, other.' },
+    description: { type: 'string', description: 'Short description of the item (color, brand, distinctive features).' },
+    location: { type: 'string', description: 'Approximate location on campus, e.g. "Main library, 2nd floor".' },
+    characteristics: { type: 'string', description: 'Additional identifying characteristics.' },
+    identifier: { type: 'string', description: 'Optional document/device identifier (passport number, NRC number, student ID number, IMEI...). Only if the user provides it. It is hashed and never stored in plaintext.' },
+  };
+  return [
+    {
+      type: 'function',
+      function: {
+        name: 'check_for_matches',
+        description: 'Search the TRACEIT database for potential matches using the structured matching engine. Use this whenever the user asks "is there a match?" - never guess matches yourself.',
+        parameters: {
+          type: 'object',
+          properties: {
+            category: commonParams.category,
+            description: { type: 'string', description: 'Description of the item to search for.' },
+            location: { type: 'string', description: 'Location of the item.' },
+          },
+          required: ['category', 'description'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'create_lost_report',
+        description: 'Create a LOST item report in Firestore for the current user. Call this after you have collected: category, description, date lost, and location.',
+        parameters: {
+          type: 'object',
+          properties: {
+            category: commonParams.category,
+            description: commonParams.description,
+            dateLost: { type: 'string', description: 'Date the item was lost, ISO format YYYY-MM-DD.' },
+            location: commonParams.location,
+            characteristics: commonParams.characteristics,
+            identifier: commonParams.identifier,
+          },
+          required: ['category', 'description', 'dateLost', 'location'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'create_found_report',
+        description: 'Create a FOUND item report in Firestore for the current user. Call this after you have collected: category, description, date found, and location.',
+        parameters: {
+          type: 'object',
+          properties: {
+            category: commonParams.category,
+            description: commonParams.description,
+            dateFound: { type: 'string', description: 'Date the item was found, ISO format YYYY-MM-DD.' },
+            location: commonParams.location,
+            characteristics: commonParams.characteristics,
+            identifier: commonParams.identifier,
+            verificationDetails: { type: 'string', description: 'For wallets/keys/bags: hidden details only the true owner would know (e.g. wallet contents, number of keys). Used later to verify claimants. Ask the user for these before creating the report.' },
+          },
+          required: ['category', 'description', 'dateFound', 'location'],
+        },
+      },
+    },
+  ];
+}
+
+/**
+ * Execute a tool call the model requested. Returns a string result for the
+ * model to read. All writes go through the secure services.
+ */
+async function executeTool(toolCall, uid, options = {}) {
+  let args = {};
+  try {
+    args = JSON.parse(toolCall.function.arguments || '{}');
+  } catch (error) {
+    return `Error: could not read the arguments for ${toolCall.function.name}.`;
+  }
+
+  switch (toolCall.function.name) {
+    case 'check_for_matches':
+      return toolCheckMatches(args);
+    case 'create_lost_report':
+      return toolCreateLostReport(args, uid, options);
+    case 'create_found_report':
+      return toolCreateFoundReport(args, uid, options);
+    default:
+      return `Error: unknown tool ${toolCall.function.name}.`;
+  }
+}
+
+/**
+ * Main entry point for the AI chat (called by the aiChat Cloud Function or
+ * the POST /api/chat Express route).
+ *
+ * @param {object} data - { message, photoPublicId?, conversationId? }
+ * @param {object} context - { auth: { uid } }
+ * @param {object} options - { runMatching } used by the Express server so
+ *   chat-created reports get matched even without Firestore triggers.
+ * @returns {Promise<object>} { reply, conversationId }
+ */
+async function handleChat(data, context, options = {}) {
+  const uid = context.auth.uid;
+
+  // 1. Rate limit AI usage (anti-abuse, cost protection) ------------------
+  try {
+    await checkRateLimit(uid, 'aiChat');
+  } catch (error) {
+    throwFriendly(error, 'You are sending messages too quickly. Please wait a moment and try again.', context);
+  }
+
+  const message = String(data.message || '').trim().slice(0, 2000);
+  const photoPublicId = data.photoPublicId || data.imagePath || null; // imagePath kept for back-compat
+  if (!message && !photoPublicId) {
+    throwFriendly(new Error('Empty message'), 'Please type a message or attach a photo.', context);
+  }
+
+  // 2. Load memory for this conversation ----------------------------------
+  const { docId, messages } = await loadConversation(uid, data.conversationId);
+
+  // 3. Optional photo understanding (vision model) ------------------------
+  let photoSummary = null;
+  if (photoPublicId) {
+    try {
+      photoSummary = await analyzeUserPhoto(photoPublicId);
+    } catch (error) {
+      throwFriendly(error, 'Sorry, I could not read that photo. Please try another one.', context);
+    }
+  }
+
+  // 4. Build the Groq request ---------------------------------------------
+  const groqMessages = [{ role: 'system', content: buildSystemPrompt() }];
+
+  // Replay previous messages so the assistant "remembers" the conversation.
+  for (const mem of messages) {
+    groqMessages.push({ role: mem.role, content: mem.content });
+  }
+
+  // If there is a photo, give the model the vision analysis as context.
+  let userContent = message;
+  if (photoSummary) {
+    userContent = `[The user attached a photo. Vision analysis of the photo: ${photoSummary}]\n\n${userContent || 'Please look at this photo and help me.'}`;
+  }
+  groqMessages.push({ role: 'user', content: userContent });
+
+  // 5. Call Groq, allowing tool use (up to MAX_TOOL_ROUNDS) ----------------
+  let assistantReply = '';
+  let memoryMessages = [...messages, { role: 'user', content: message || '[photo]' }];
+
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    const response = await groq.generateReply(groqMessages, {
+      temperature: 0.7,
+      maxTokens: 900,
+      // Give the model our tools so it can create reports / check matches.
+      tools: toolDefinitions(),
+    });
+
+    if (response.tool_calls && response.tool_calls.length > 0) {
+      // The model wants to do something (create a report / check matches).
+      // Feed the results back and let it write the final reply.
+      groqMessages.push({
+        role: 'assistant',
+        content: response.content || null,
+        tool_calls: response.tool_calls,
+      });
+
+      for (const toolCall of response.tool_calls) {
+        let toolResult;
+        try {
+          toolResult = await executeTool(toolCall, uid, options);
+        } catch (error) {
+          toolResult = `Error: ${error.message || 'the operation failed.'}`;
+        }
+        groqMessages.push({
+          role: 'tool',
+          tool_call_id: toolCall.id,
+          content: toolResult,
+        });
+      }
+      // Continue the loop to get the final human-readable reply.
+      continue;
+    }
+
+    assistantReply = response.content;
+    memoryMessages.push({ role: 'assistant', content: assistantReply });
+    break;
+  }
+
+  if (!assistantReply) {
+    assistantReply = 'Something went wrong while thinking. Please try again.';
+  }
+
+  // 6. Persist memory (capped, so no unbounded storage) --------------------
+  await saveConversation(docId, memoryMessages);
+
+  return { reply: assistantReply, conversationId: docId };
+}
+
+module.exports = { handleChat };
