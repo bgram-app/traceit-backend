@@ -46,6 +46,7 @@ module.exports = {
   get firestore() { return admin.firestore(ensureApp()); },
   get auth() { return admin.auth(ensureApp()); },
   get storage() { return admin.storage(ensureApp()); },
+  FieldValue: admin.firestore.FieldValue,
   // Server timestamp helper - writes the CURRENT server time into documents
   // so clients cannot fake timestamps.
   serverTimestamp: admin.firestore.FieldValue.serverTimestamp,
