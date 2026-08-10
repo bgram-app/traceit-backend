@@ -23,7 +23,7 @@
  * next call so the assistant remembers what was discussed.
  */
 
-const { firestore, serverTimestamp } = require('../firebase');
+const { firestore, serverTimestamp, FieldValue } = require('../firebase');
 const groq = require('./groqService');
 const cloudinary = require('../cloudinary');
 const { createReport } = require('../reports/reportService');
@@ -104,7 +104,7 @@ async function saveConversation(docId, messages) {
   }));
   await firestore.collection('aiConversations').doc(docId).update({
     recentMessages: recent,
-    messageCount: firestore.FieldValue.increment(1),
+  messageCount: FieldValue.increment(1),
     lastActivityAt: serverTimestamp(),
   });
 }
