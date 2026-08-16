@@ -457,10 +457,18 @@ async function getQr() {
  * restarts because its session lives in Firestore, not on the disk.
  * Guarded so a missing Firebase credential never blocks the HTTP server.
  */
+// Auto-start on boot unless disabled. When the OFFICIAL Cloud API channel
+// (whatsappCloud.js) is configured we skip the unofficial Baileys socket so
+// we do not run two channels at once (and do not waste a QR flow).
 if (process.env.WHATSAPP_ENABLED !== 'false') {
-  setTimeout(() => {
-    startSocket().catch(() => {});
-  }, 1500);
+  const cloudConfigured = Boolean(
+    process.env.WHATSAPP_CLOUD_TOKEN && process.env.WHATSAPP_CLOUD_PHONE_ID
+  );
+  if (!cloudConfigured) {
+    setTimeout(() => {
+      startSocket().catch(() => {});
+    }, 1500);
+  }
 }
 
 module.exports = {

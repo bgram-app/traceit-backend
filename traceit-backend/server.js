@@ -32,6 +32,7 @@ const { auth } = require('./firebase');
 const api = require('./api');
 const cloudinary = require('./cloudinary');
 const whatsapp = require('./whatsapp');
+const whatsappCloud = require('./whatsappCloud');
 const { AppError } = require('./util/errors');
 
 const app = express();
@@ -50,6 +51,21 @@ app.use((req, res, next) => {
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
+
+// ---------------------------------------------------------------------------
+// WhatsApp Cloud API webhook (Meta calls this - NO auth token, it is verified
+// by signature instead).
+// ---------------------------------------------------------------------------
+
+// GET: Meta verifies the webhook by sending a challenge; we only answer it
+// when the verify token matches the one we configured.
+app.get('/api/whatsapp/webhook', whatsappCloud.handleWebhookGet);
+
+// POST: Meta posts inbound messages here. The body must stay RAW so we can
+// verify Meta's HMAC signature over the exact bytes, so this route parses
+// the body itself (express.raw) and is registered BEFORE the global JSON
+// parser below - otherwise the signature check could never pass.
+app.post('/api/whatsapp/webhook', express.raw({ type: '*/*' }), whatsappCloud.handleWebhookPost);
 
 app.use(express.json({ limit: '1mb' }));
 
@@ -119,6 +135,7 @@ app.get('/api/health', (req, res) => {
       process.env.CLOUDINARY_API_SECRET
     ),
     whatsapp: whatsapp.getStatus(),
+    whatsappCloud: whatsappCloud.getStatus(),
   });
 });
 
@@ -175,10 +192,14 @@ app.post('/api/admin/user-role', requireUser, handler(({ data, uid }) => api.han
 // WhatsApp bot (linking controls are sensitive -> admins only)
 // ---------------------------------------------------------------------------
 
-// Current bot status: connected / waiting for a scan / offline.
+// Current bot status: the official Cloud API channel plus (if linked) the
+// unofficial Baileys channel. connected / waiting for a scan / offline.
 app.post('/api/whatsapp/status', requireUser, handler(async ({ uid }) => {
   await api.requireAdmin(uid);
-  return whatsapp.getStatus();
+  return {
+    ...whatsapp.getStatus(),
+    cloud: whatsappCloud.getStatus(),
+  };
 }));
 
 // Start (or resume) the linking flow so a fresh QR code is produced.

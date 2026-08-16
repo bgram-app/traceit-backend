@@ -44,11 +44,18 @@ async function notifyUser(userId, type, title, body, linkData = {}) {
   }
 
   // WhatsApp users get the same message as a text from the bot.
-  // Lazy require avoids a circular import (whatsapp.js -> api.js -> notify.js).
+  // Lazy requires avoid circular imports (whatsapp.js -> api.js -> notify.js).
+  // Prefer the OFFICIAL Cloud API channel when it is configured; fall back
+  // to the unofficial Baileys channel otherwise.
   if (String(userId).startsWith('wa_')) {
     try {
-      const whatsapp = require('../whatsapp');
-      await whatsapp.sendWhatsAppNotification(userId, `${title}\n\n${body}`);
+      const cloud = require('../whatsappCloud');
+      if (cloud.isConfigured()) {
+        await cloud.sendWhatsAppNotification(userId, `${title}\n\n${body}`);
+      } else {
+        const whatsapp = require('../whatsapp');
+        await whatsapp.sendWhatsAppNotification(userId, `${title}\n\n${body}`);
+      }
     } catch (error) {
       // A failed WhatsApp send must never break the main flow either.
       console.error('[traceit] WhatsApp notification failed', error && error.message ? error.message : error);
