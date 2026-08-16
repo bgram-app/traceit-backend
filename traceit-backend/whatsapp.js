@@ -62,6 +62,7 @@ let qrDataUrl = null;     // the QR rendered as a PNG data URL (for the admin pa
 let qrForDataUrl = null;  // which QR string qrDataUrl was rendered from
 let starting = false;     // guard so we never start two sockets at once
 let reconnectTimer = null;
+let pairingCode = null;    // an 8-char code to TYPE into WhatsApp (alternative to QR)
 let pendingOutgoing = Promise.resolve(); // tiny queue so messages send one at a time
 
 // WhatsApp users get a synthetic uid: 'wa_<phonenumber>'. This lets the
@@ -190,20 +191,24 @@ async function startSocket() {
     sock.ev.on('connection.update', (update) => {
       if (update.qr) {
         // A new QR code is ready - remember it so the admin page can show it.
+        // A fresh QR supersedes any pending pairing code, so clear that too.
         qrData = update.qr;
         qrDataUrl = null;
         qrForDataUrl = null;
+        pairingCode = null;
       }
       if (update.connection === 'open') {
         connected = true;
         qrData = null;
         qrDataUrl = null;
+        pairingCode = null;
         // sock.user.id looks like '26097xxxxxxx:3@s.whatsapp.net' -> take the number.
         waNumber = sock && sock.user ? String(sock.user.id || '').split(':')[0] : null;
         console.log(`[wa] ✅ WhatsApp connected as ${waNumber}`);
       }
       if (update.connection === 'close') {
         connected = false;
+        pairingCode = null;
         const statusCode = update.lastDisconnect && update.lastDisconnect.error
           ? update.lastDisconnect.error.output && update.lastDisconnect.error.output.statusCode
           : null;
@@ -378,6 +383,7 @@ function getStatus() {
   return {
     connected: Boolean(sock && connected),
     linking: Boolean(qrData),       // true = a QR is waiting to be scanned
+    pairing: pairingCode || null,   // a pairing code to type instead of QR
     started: Boolean(sock),
     waNumber,
   };
@@ -387,6 +393,48 @@ function getStatus() {
 async function startLinking() {
   if (!sock) await startSocket();
   return getStatus();
+}
+
+/**
+ * Ask WhatsApp for an 8-character PAIRING CODE instead of a QR code.
+ *
+ * WHY THIS EXISTS: QR scanning can fail for several reasons (the code
+ * expired between refreshes, the camera struggles, or WhatsApp's new
+ * passkey gate on some numbers). A pairing code is TYPED into WhatsApp
+ * (Settings → Linked devices → Link with phone number instead), so there
+ * is nothing to scan at all - the code is simply entered on the phone.
+ *
+ * @param {string} number - the bot's phone number, international digits
+ *        only (no +, spaces or dashes), e.g. '26097xxxxxxx'
+ * @returns {Promise<{code: string}>} the code to type into WhatsApp
+ */
+async function requestPairingCode(number) {
+  const digits = String(number || '').replace(/[^0-9]/g, '');
+  if (digits.length < 8 || digits.length > 15) {
+    throw new AppError('Enter the number in international format, digits only (e.g. 26097xxxxxxx).', 'invalid-argument');
+  }
+  if (connected) {
+    throw new AppError('The bot is already connected to a number. Unlink it first to switch numbers.', 'failed-precondition');
+  }
+  if (!sock) await startSocket();
+
+  // A pairing code only works while the socket is mid-linking (a QR is
+  // waiting). Give Baileys a few seconds to reach that state (this also
+  // covers the moment where startSocket() is still in progress).
+  for (let i = 0; i < 20 && !qrData; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  if (!sock) {
+    throw new AppError('The WhatsApp bot could not start. Try again in a moment.', 'unavailable');
+  }
+  if (!qrData) {
+    throw new AppError('The bot is not in linking mode. Click "Link WhatsApp" first, then request a code.', 'failed-precondition');
+  }
+
+  // Baileys sends the pairing request to WhatsApp and returns the code.
+  pairingCode = await sock.requestPairingCode(digits);
+  console.log(`[wa] Pairing code requested for +${digits}`);
+  return { code: pairingCode };
 }
 
 /** The current QR as a PNG data URL, or null if none is waiting. */
@@ -419,6 +467,7 @@ module.exports = {
   getStatus,
   startLinking,
   getQr,
+  requestPairingCode,
   logout,
   sendWhatsAppNotification,
   waUid,

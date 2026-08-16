@@ -193,6 +193,13 @@ app.post('/api/whatsapp/qr', requireUser, handler(async ({ uid }) => {
   return whatsapp.getQr();
 }));
 
+// Pairing code: link by typing an 8-char code into WhatsApp instead of
+// scanning a QR. The phone number is the one being linked as the bot.
+app.post('/api/whatsapp/pairing', requireUser, handler(async ({ data, uid }) => {
+  await api.requireAdmin(uid);
+  return whatsapp.requestPairingCode((data || {}).number);
+}));
+
 // Unlink the bot: end the WhatsApp session and delete stored credentials.
 app.post('/api/whatsapp/logout', requireUser, handler(async ({ uid }) => {
   await api.requireAdmin(uid);
