@@ -31,6 +31,7 @@ const express = require('express');
 const { auth } = require('./firebase');
 const api = require('./api');
 const cloudinary = require('./cloudinary');
+const whatsapp = require('./whatsapp');
 const { AppError } = require('./util/errors');
 
 const app = express();
@@ -117,6 +118,7 @@ app.get('/api/health', (req, res) => {
       process.env.CLOUDINARY_API_KEY &&
       process.env.CLOUDINARY_API_SECRET
     ),
+    whatsapp: whatsapp.getStatus(),
   });
 });
 
@@ -168,6 +170,35 @@ app.post('/api/admin/reports', requireUser, handler(({ data, uid }) => api.handl
 app.post('/api/admin/report-status', requireUser, handler(({ data, uid }) => api.handleAdminSetReportStatus(data, uid)));
 app.post('/api/admin/users', requireUser, handler(({ data, uid }) => api.handleAdminListUsers(data, uid)));
 app.post('/api/admin/user-role', requireUser, handler(({ data, uid }) => api.handleAdminSetUserRole(data, uid)));
+
+// ---------------------------------------------------------------------------
+// WhatsApp bot (linking controls are sensitive -> admins only)
+// ---------------------------------------------------------------------------
+
+// Current bot status: connected / waiting for a scan / offline.
+app.post('/api/whatsapp/status', requireUser, handler(async ({ uid }) => {
+  await api.requireAdmin(uid);
+  return whatsapp.getStatus();
+}));
+
+// Start (or resume) the linking flow so a fresh QR code is produced.
+app.post('/api/whatsapp/start', requireUser, handler(async ({ uid }) => {
+  await api.requireAdmin(uid);
+  return whatsapp.startLinking();
+}));
+
+// The current QR code as a PNG data URL (polled by the admin page).
+app.post('/api/whatsapp/qr', requireUser, handler(async ({ uid }) => {
+  await api.requireAdmin(uid);
+  return whatsapp.getQr();
+}));
+
+// Unlink the bot: end the WhatsApp session and delete stored credentials.
+app.post('/api/whatsapp/logout', requireUser, handler(async ({ uid }) => {
+  await api.requireAdmin(uid);
+  await whatsapp.logout();
+  return { ok: true };
+}));
 
 // Start listening (Render sets PORT automatically).
 app.listen(PORT, () => {
