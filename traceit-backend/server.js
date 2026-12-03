@@ -14,11 +14,11 @@
  * --------
  * Every /api route (except /api/health) verifies the caller's Firebase ID
  * token (sent as "Authorization: Bearer <token>"). The token proves who the
- * user is; api.js then checks what they may do. The Groq key and the
+ * user is; api.js then checks what they may do. The Gemini key and the
  * Cloudinary secret live only in this server's environment variables.
  *
  * ENV VARS REQUIRED IN PRODUCTION (set them in Render -> Environment):
- *   GROQ_API_KEY               - your Groq key (server-side secret)
+ *   GEMINI_API_KEY             - your Google Gemini key (server-side secret)
  *   FIREBASE_SERVICE_ACCOUNT   - the JSON of a Firebase service-account key
  *   CLOUDINARY_CLOUD_NAME      - from your Cloudinary dashboard
  *   CLOUDINARY_API_KEY         - from Cloudinary -> View API Keys
@@ -124,10 +124,14 @@ function handler(fn) {
 
 // Health check - lets Render confirm the server is alive.
 app.get('/api/health', (req, res) => {
+  // The assistant runs on Google Gemini when that key is set.
+  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
   res.json({
     ok: true,
     name: 'traceit-backend',
     time: new Date().toISOString(),
+    aiProvider: geminiConfigured ? 'gemini' : 'groq',
+    geminiConfigured,
     groqConfigured: Boolean(process.env.GROQ_API_KEY),
     cloudinaryConfigured: Boolean(
       process.env.CLOUDINARY_CLOUD_NAME &&

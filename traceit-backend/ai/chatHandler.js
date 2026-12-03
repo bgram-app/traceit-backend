@@ -1,14 +1,21 @@
 /**
  * chatHandler.js
  * --------------
- * The brain of the TRACEIT assistant. It decides what to send to Groq,
- * what tools the model may use, and what happens after the model replies.
+ * The brain of the TRACEIT assistant. It decides what to send to the AI
+ * provider, what tools the model may use, and what happens after the model
+ * replies.
  *
  * ARCHITECTURE
  * ------------
- *   Browser  -->  aiChat callable  -->  this file  -->  groqService  -->  Groq
- *                                              ^                          |
- *                                              +----  tool results  ------+
+ *   Browser --> aiChat callable --> this file --> geminiService --> Gemini
+ *                                            ^                        |
+ *                                            +---  tool results  -----+
+ *
+ * PROVIDER
+ * --------
+ * Google Gemini is the default (GEMINI_API_KEY). If only a GROQ_API_KEY is
+ * configured, the identical groqService is used instead - nothing below
+ * changes, because both services share the same interface.
  *
  * The AI is NOT allowed to invent matches. If it wants to check for matches
  * it must call the `check_for_matches` tool, which runs the deterministic
@@ -24,7 +31,12 @@
  */
 
 const { firestore, serverTimestamp, FieldValue } = require('../firebase');
+const gemini = require('./geminiService');
 const groq = require('./groqService');
+
+// Pick the AI provider once, at load time: Gemini when its key is present,
+// otherwise Groq. Both expose generateReply() and analyzeImage().
+const ai = gemini.hasApiKey() ? gemini : groq;
 const cloudinary = require('../cloudinary');
 const { createReport } = require('../reports/reportService');
 const { findMatches } = require('../matching/matchEngine');
@@ -35,7 +47,8 @@ const { throwFriendly } = require('../util/errors');
 // dropped - we do not store entire conversations forever (data retention).
 const MAX_MEMORY_MESSAGES = 20;
 // Cap on how many tool-call rounds we allow (prevents runaway loops).
-const MAX_TOOL_ROUNDS = 2;
+// Three rounds is enough for "check matches -> create report -> answer".
+const MAX_TOOL_ROUNDS = 3;
 
 /**
  * The assistant's personality + safety rules. This is where the AI learns
@@ -104,15 +117,16 @@ async function saveConversation(docId, messages) {
   }));
   await firestore.collection('aiConversations').doc(docId).update({
     recentMessages: recent,
-  messageCount: FieldValue.increment(1),
+    // FieldValue must come from the admin namespace - see firebase.js.
+    messageCount: FieldValue.increment(1),
     lastActivityAt: serverTimestamp(),
   });
 }
 
 /**
  * If the user sent a photo, download it (from Cloudinary - the backend owns
- * the API secret, so it can fetch authenticated images) and run the Groq
- * vision model on it. Returns a short, safe description of the image.
+ * the API secret, so it can fetch authenticated images) and run the vision
+ * model on it. Returns a short, safe description of the image.
  * The raw OCR text is used in memory only - never stored in full.
  */
 async function analyzeUserPhoto(photoPublicId) {
@@ -122,7 +136,7 @@ async function analyzeUserPhoto(photoPublicId) {
   if (buffer.length > 5 * 1024 * 1024) {
     throw new Error('Image is too large.');
   }
-  const description = await groq.analyzeImage(
+  const description = await ai.analyzeImage(
     buffer.toString('base64'),
     mimeType,
     'Describe this lost-and-found item in detail for a report: what is it, its category, color, material, brand, any distinctive marks, and the exact text of any visible document numbers (do NOT repeat full numbers - describe them as "an ID number starting with ..."). Say clearly what is not visible.'
@@ -218,7 +232,7 @@ async function toolCreateFoundReport(args, uid, options) {
 }
 
 /**
- * The tool definitions sent to Groq. Each tool has a JSON schema so the
+ * The tool definitions sent to the AI provider. Each tool has a JSON schema so the
  * model knows exactly which fields to fill in.
  */
 function toolDefinitions() {
@@ -351,12 +365,12 @@ async function handleChat(data, context, options = {}) {
     }
   }
 
-  // 4. Build the Groq request ---------------------------------------------
-  const groqMessages = [{ role: 'system', content: buildSystemPrompt() }];
+  // 4. Build the AI request ------------------------------------------------
+  const aiMessages = [{ role: 'system', content: buildSystemPrompt() }];
 
   // Replay previous messages so the assistant "remembers" the conversation.
   for (const mem of messages) {
-    groqMessages.push({ role: mem.role, content: mem.content });
+    aiMessages.push({ role: mem.role, content: mem.content });
   }
 
   // If there is a photo, give the model the vision analysis as context.
@@ -364,14 +378,14 @@ async function handleChat(data, context, options = {}) {
   if (photoSummary) {
     userContent = `[The user attached a photo. Vision analysis of the photo: ${photoSummary}]\n\n${userContent || 'Please look at this photo and help me.'}`;
   }
-  groqMessages.push({ role: 'user', content: userContent });
+  aiMessages.push({ role: 'user', content: userContent });
 
-  // 5. Call Groq, allowing tool use (up to MAX_TOOL_ROUNDS) ----------------
+  // 5. Call the provider, allowing tool use (up to MAX_TOOL_ROUNDS) --------
   let assistantReply = '';
   let memoryMessages = [...messages, { role: 'user', content: message || '[photo]' }];
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const response = await groq.generateReply(groqMessages, {
+    const response = await ai.generateReply(aiMessages, {
       temperature: 0.7,
       maxTokens: 900,
       // Give the model our tools so it can create reports / check matches.
@@ -381,7 +395,7 @@ async function handleChat(data, context, options = {}) {
     if (response.tool_calls && response.tool_calls.length > 0) {
       // The model wants to do something (create a report / check matches).
       // Feed the results back and let it write the final reply.
-      groqMessages.push({
+      aiMessages.push({
         role: 'assistant',
         content: response.content || null,
         tool_calls: response.tool_calls,
@@ -394,9 +408,11 @@ async function handleChat(data, context, options = {}) {
         } catch (error) {
           toolResult = `Error: ${error.message || 'the operation failed.'}`;
         }
-        groqMessages.push({
+        aiMessages.push({
           role: 'tool',
           tool_call_id: toolCall.id,
+          // Gemini addresses tool results by function name; Groq ignores this.
+          name: (toolCall.function && toolCall.function.name) || 'tool',
           content: toolResult,
         });
       }
@@ -410,7 +426,7 @@ async function handleChat(data, context, options = {}) {
   }
 
   if (!assistantReply) {
-    assistantReply = 'Something went wrong while thinking. Please try again.';
+    assistantReply = 'Sorry, I could not finish that just now. Please try again in a moment.';
   }
 
   // 6. Persist memory (capped, so no unbounded storage) --------------------
