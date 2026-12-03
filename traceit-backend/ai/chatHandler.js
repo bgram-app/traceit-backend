@@ -42,6 +42,7 @@ const { createReport } = require('../reports/reportService');
 const { findMatches } = require('../matching/matchEngine');
 const { checkRateLimit } = require('../util/rateLimit');
 const { throwFriendly } = require('../util/errors');
+const { todayLabel, resolveReportDate } = require('../util/dateNormalize');
 
 // How many of the most recent messages we keep as memory. Older ones are
 // dropped - we do not store entire conversations forever (data retention).
@@ -59,6 +60,10 @@ function buildSystemPrompt() {
   return `You are the TRACEIT assistant for THANI-TECH's Lost & Found platform. You help people report lost and found items and reconnect them with their owners. Your tone is warm, helpful, clear and concise - like a friendly helper, not a generic chatbot.
 
 Your tagline: "Lost. Found. Connected."
+
+TODAY'S DATE
+- Today is ${todayLabel()} (Africa/Lusaka time).
+- When a user says "today", "yesterday", "last week", "3 days ago" or a weekday, work the real date out from today's date before calling a tool. Never use a year other than ${todayLabel().split(' ').pop()} unless the user states it.
 
 HOW TO HELP:
 - If the user says they lost something: ask what item it was, the category (study permit, passport, NRC, student ID, driver's licence, phone, laptop, wallet, keys, bank card, bag, books, electronics, other), a short description, the date it was lost, and the approximate location. Offer to create the report.
@@ -205,7 +210,9 @@ async function toolCreateLostReport(args, uid, options) {
   const result = await createReport('lost', {
     category: args.category,
     description: args.description,
-    dateLost: args.dateLost,
+    // The server resolves relative dates ("yesterday") itself, so a wrong
+    // year guessed by the model can never be saved on the report.
+    dateLost: resolveReportDate(args.dateLost, { userMessage: options.userMessage }),
     location: args.location,
     characteristics: args.characteristics,
     identifier: args.identifier,
@@ -221,7 +228,7 @@ async function toolCreateFoundReport(args, uid, options) {
   const result = await createReport('found', {
     category: args.category,
     description: args.description,
-    dateFound: args.dateFound,
+    dateFound: resolveReportDate(args.dateFound, { userMessage: options.userMessage }),
     location: args.location,
     characteristics: args.characteristics,
     identifier: args.identifier,
@@ -383,6 +390,9 @@ async function handleChat(data, context, options = {}) {
   // 5. Call the provider, allowing tool use (up to MAX_TOOL_ROUNDS) --------
   let assistantReply = '';
   let memoryMessages = [...messages, { role: 'user', content: message || '[photo]' }];
+  // The user's own words are passed to the tools so relative dates such as
+  // "yesterday" are resolved on the server rather than guessed by the model.
+  const toolOptions = { ...options, userMessage: message };
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
     const response = await ai.generateReply(aiMessages, {
@@ -399,12 +409,18 @@ async function handleChat(data, context, options = {}) {
         role: 'assistant',
         content: response.content || null,
         tool_calls: response.tool_calls,
+        // Gemini 3 requires the ORIGINAL parts here: they carry the
+        // thoughtSignature that must accompany a function call when it is
+        // sent back in the history. Dropping it makes the next request fail
+        // with HTTP 400 ("Function call is missing a thought_signature").
+        // Groq ignores this field, so it is safe for both providers.
+        _geminiParts: response._geminiParts,
       });
 
       for (const toolCall of response.tool_calls) {
         let toolResult;
         try {
-          toolResult = await executeTool(toolCall, uid, options);
+          toolResult = await executeTool(toolCall, uid, toolOptions);
         } catch (error) {
           toolResult = `Error: ${error.message || 'the operation failed.'}`;
         }
