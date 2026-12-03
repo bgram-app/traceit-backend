@@ -47,17 +47,19 @@ function getClient() {
  * Keeping them in config (not hard-coded throughout the app) makes it
  * trivial to upgrade models later without touching business logic.
  *
- * Default: qwen/qwen3.6-27b - Groq's current multimodal model. It handles
+ * Default: qwen/qwen3.8-27b - Groq's current multimodal model. It handles
  * chat, image understanding AND tool use, so one model powers the whole
- * assistant. (llama-3.3-70b-versatile and the llama-3.2-vision models were
- * decommissioned by Groq in 2026 - see console.groq.com/docs/deprecations.)
+ * assistant. (llama-3.3-70b-versatile, the llama-3.2-vision models and
+ * qwen3.6-27b were decommissioned by Groq - see
+ * console.groq.com/docs/deprecations. An unknown model name fails with a
+ * 404 "model_not_found", which is why this default must track the live list.)
  */
 function chatModel() {
-  return process.env.GROQ_CHAT_MODEL || 'qwen/qwen3.6-27b';
+  return process.env.GROQ_CHAT_MODEL || 'qwen/qwen3.8-27b';
 }
 
 function visionModel() {
-  return process.env.GROQ_VISION_MODEL || 'qwen/qwen3.6-27b';
+  return process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
 }
 
 /**
