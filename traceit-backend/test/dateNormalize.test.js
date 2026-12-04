@@ -61,6 +61,36 @@ test('a year the user actually said is kept', () => {
   );
 });
 
+test('a date stated a turn earlier still applies when the tool runs later', () => {
+  // The user said "today", then answered a follow-up question; the model
+  // guessed 10 Aug from thin air. The earlier "today" must win.
+  const result = resolveReportDate('2026-08-10', {
+    userMessage: 'A student ID card and 200 kwacha.',
+    userMessages: ['I found a black leather wallet at the library today.', 'A student ID card and 200 kwacha.'],
+    now: NOW,
+  });
+  assert.equal(result, '2026-12-03');
+});
+
+test('the most recent date statement wins', () => {
+  const result = resolveReportDate('', {
+    userMessage: 'please file it',
+    userMessages: ['I lost it today', 'Actually it was yesterday'],
+    now: NOW,
+  });
+  assert.equal(result, '2026-12-02');
+});
+
+test('a year the user gave earlier is still respected', () => {
+  const result = resolveReportDate('2025-05-14', {
+    userMessage: 'yes, file it',
+    userMessages: ['I lost it on 14 May 2025'],
+    now: NOW,
+  });
+  assert.equal(result, '2025-05-14');
+});
+
+/** Append-style tests above; the original single-message tests stay below. */
 test('missing or unreadable dates fall back to today', () => {
   assert.equal(resolveReportDate(undefined, { now: NOW }), '2026-12-03');
   assert.equal(resolveReportDate('sometime', { userMessage: 'no date here', now: NOW }), '2026-12-03');

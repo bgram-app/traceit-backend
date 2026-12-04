@@ -501,7 +501,15 @@ async function handleChat(data, context, options = {}) {
   let memoryMessages = [...messages, { role: 'user', content: message || '[photo]' }];
   // The user's own words are passed to the tools so relative dates such as
   // "yesterday" are resolved on the server rather than guessed by the model.
-  const toolOptions = { ...options, userMessage: message };
+  // The last few turns go too: users often say the date first ("I lost it
+  // yesterday") and only answer the follow-up questions later, when the tool
+  // actually runs. Newest statement wins inside resolveReportDate.
+  const recentUserMessages = messages
+    .filter((entry) => entry.role === 'user')
+    .slice(-5)
+    .map((entry) => String(entry.content || ''))
+    .filter((text) => text && text !== '[photo]');
+  const toolOptions = { ...options, userMessage: message, userMessages: recentUserMessages };
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
     const response = await ai.generateReply(aiMessages, {

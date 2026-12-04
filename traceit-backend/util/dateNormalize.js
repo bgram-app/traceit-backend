@@ -123,16 +123,34 @@ function pullIntoLastYear(iso, nowISO) {
 /**
  * Resolve the date for an AI-created report.
  *
+ * The date can be stated several turns before the tool runs: "I lost my
+ * wallet yesterday" is often followed by "a student ID and 200 kwacha" and
+ * only THEN does the model file the report. So we look at the recent user
+ * messages, newest first, and take the first relative date we find. The most
+ * recent statement wins ("yesterday" after an earlier "today" means
+ * yesterday). The model's guess is only used when the user never said a date.
+ *
  * @param {string} value - the date the model proposed (usually YYYY-MM-DD)
- * @param {{ userMessage?: string, now?: Date }} options
+ * @param {{ userMessage?: string, userMessages?: string[], now?: Date }} options
+ *   userMessages is the recent conversation, oldest first; userMessage is the
+ *   newest one and is still accepted on its own for older callers.
  * @returns {string} a YYYY-MM-DD date that is never in the future
  */
-function resolveReportDate(value, { userMessage = '', now = new Date() } = {}) {
+function resolveReportDate(value, { userMessage = '', userMessages = [], now = new Date() } = {}) {
   const nowISO = todayISO(now);
 
+  // Oldest -> newest, so scanning backwards finds the most recent statement.
+  const said = [];
+  for (const entry of [...userMessages, userMessage]) {
+    const text = String(entry || '').trim();
+    if (text) said.push(text);
+  }
+
   // 1. The user's own words beat the model's guess.
-  const relative = relativeDateFromMessage(userMessage, nowISO);
-  if (relative) return relative;
+  for (let i = said.length - 1; i >= 0; i -= 1) {
+    const relative = relativeDateFromMessage(said[i], nowISO);
+    if (relative) return relative;
+  }
 
   // 2. No date at all -> today.
   const text = String(value == null ? '' : value).trim();
@@ -149,7 +167,7 @@ function resolveReportDate(value, { userMessage = '', now = new Date() } = {}) {
   if (iso > nowISO) iso = nowISO;
 
   // 5. Correct an invented year when the user never mentioned one.
-  const userSaidYear = /\b(?:19|20)\d{2}\b/.test(String(userMessage || ''));
+  const userSaidYear = said.some((text) => /\b(?:19|20)\d{2}\b/.test(text));
   const modelSaidYear = /\b(?:19|20)\d{2}\b/.test(text);
   if (!userSaidYear && modelSaidYear) iso = pullIntoLastYear(iso, nowISO);
 
