@@ -33,12 +33,18 @@
 const { firestore, serverTimestamp, FieldValue } = require('../firebase');
 const gemini = require('./geminiService');
 const groq = require('./groqService');
+const { createProviderChain } = require('./providerChain');
 
 // Pick the AI provider once, at load time: Gemini when its key is present,
-// otherwise Groq. Both expose generateReply() and analyzeImage().
-const ai = gemini.hasApiKey() ? gemini : groq;
+// otherwise Groq. Both expose generateReply() and analyzeImage(). The chain
+// retries the other provider when the primary cannot answer (Gemini's
+// "high demand" 503 spikes), so an outage no longer ends the conversation.
+const ai = gemini.hasApiKey()
+  ? createProviderChain({ primary: gemini, secondary: groq, primaryName: 'gemini', secondaryName: 'groq' })
+  : createProviderChain({ primary: groq, secondary: gemini, primaryName: 'groq', secondaryName: 'gemini' });
 const cloudinary = require('../cloudinary');
 const { createReport } = require('../reports/reportService');
+const { createReportTools } = require('./reportTools');
 const { findMatches } = require('../matching/matchEngine');
 const { checkRateLimit } = require('../util/rateLimit');
 const { throwFriendly } = require('../util/errors');
@@ -50,6 +56,9 @@ const MAX_MEMORY_MESSAGES = 20;
 // Cap on how many tool-call rounds we allow (prevents runaway loops).
 // Three rounds is enough for "check matches -> create report -> answer".
 const MAX_TOOL_ROUNDS = 3;
+
+// Tools that read the user's own reports (ownership checks live in that file).
+const reportTools = createReportTools({ firestore });
 
 /**
  * The assistant's personality + safety rules. This is where the AI learns
@@ -76,6 +85,8 @@ HOW TO HELP:
 - For wallets, ask what was inside (contents) and for keys ask how many keys and any distinctive keychain/cover details. Explain that this hidden information is used later to verify that the true owner is claiming the item.
 - Use the create_lost_report / create_found_report tools to file reports for the user. Before calling a tool, confirm the key details with the user if anything is missing.
 - Use the check_for_matches tool whenever you want to know if a match exists. NEVER guess or invent a match.
+- Use list_my_reports when the user asks what they have reported, whether they have any reports, or about their items without giving a reference. Use get_report when they give a reference id. Only ever show the user their own reports: if a reference belongs to someone else, say you cannot find it on their account and move on.
+- When you list reports, keep it to one short line each (status, category, description, reference id).
 - Explain required information simply, following the STYLE rules above.
 
 SAFETY RULES (never break these):
@@ -275,6 +286,35 @@ function toolDefinitions() {
     {
       type: 'function',
       function: {
+        name: 'list_my_reports',
+        description: "List the reports the current user has filed (lost and found), newest first, with each reference id and status. Use when the user asks what they have reported or asks about their items without giving a reference.",
+        parameters: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', description: 'Optional filter: "lost" or "found". Leave out for both.' },
+          },
+          required: [],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'get_report',
+        description: "Show one of the current user's own reports by its reference id (for example a8gtNC4eELUPJ66G0lvH), including status, dates and details. Use before answering a question about a specific report.",
+        parameters: {
+          type: 'object',
+          properties: {
+            reportId: { type: 'string', description: 'The report reference id the user gave.' },
+            type: { type: 'string', description: 'Optional: "lost" or "found" if the user said which.' },
+          },
+          required: ['reportId'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
         name: 'create_lost_report',
         description: 'Create a LOST item report in Firestore for the current user. Call this after you have collected: category, description, date lost, and location.',
         parameters: {
@@ -329,6 +369,10 @@ async function executeTool(toolCall, uid, options = {}) {
   switch (toolCall.function.name) {
     case 'check_for_matches':
       return toolCheckMatches(args);
+    case 'list_my_reports':
+      return reportTools.listMyReports(args, uid);
+    case 'get_report':
+      return reportTools.getReport(args, uid);
     case 'create_lost_report':
       return toolCreateLostReport(args, uid, options);
     case 'create_found_report':
