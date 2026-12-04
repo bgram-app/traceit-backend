@@ -293,7 +293,6 @@ function toolDefinitions() {
           properties: {
             type: { type: 'string', description: 'Optional filter: "lost" or "found". Leave out for both.' },
           },
-          required: [],
         },
       },
     },
@@ -500,4 +499,8 @@ async function handleChat(data, context, options = {}) {
   return { reply: assistantReply, conversationId: docId };
 }
 
-module.exports = { handleChat };
+module.exports = {
+  handleChat,
+  // Exposed for tests and diagnostics only.
+  _toolDefinitions: toolDefinitions,
+};
