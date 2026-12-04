@@ -45,6 +45,10 @@ const ai = gemini.hasApiKey()
 const cloudinary = require('../cloudinary');
 const { createReport } = require('../reports/reportService');
 const { createReportTools } = require('./reportTools');
+const { createMatchTools } = require('./matchTools');
+const { createMatchView } = require('../matching/matchView');
+const { createClaimService } = require('../matching/claimService');
+const { notifyUser } = require('../notify/notify');
 const { findMatches } = require('../matching/matchEngine');
 const { checkRateLimit } = require('../util/rateLimit');
 const { throwFriendly } = require('../util/errors');
@@ -59,6 +63,13 @@ const MAX_TOOL_ROUNDS = 3;
 
 // Tools that read the user's own reports (ownership checks live in that file).
 const reportTools = createReportTools({ firestore });
+// Tools that read matches and submit claims, sharing the exact privacy view
+// and claim rules the HTTP API uses (matching/matchView.js, claimService.js).
+const matchTools = createMatchTools({
+  firestore,
+  matchView: createMatchView({ firestore }),
+  claimService: createClaimService({ firestore, notify: notifyUser, serverTimestamp }),
+});
 
 /**
  * The assistant's personality + safety rules. This is where the AI learns
@@ -87,6 +98,9 @@ HOW TO HELP:
 - Use the check_for_matches tool whenever you want to know if a match exists. NEVER guess or invent a match.
 - Use list_my_reports when the user asks what they have reported, whether they have any reports, or about their items without giving a reference. Use get_report when they give a reference id. Only ever show the user their own reports: if a reference belongs to someone else, say you cannot find it on their account and move on.
 - When you list reports, keep it to one short line each (status, category, description, reference id).
+- Use list_my_matches when the user asks whether their item has been found, about "a match", or what matches they have. Use get_match for the details of one match. NEVER invent a match: only describe matches these tools return.
+- Use claim_match only when the user who LOST the item wants to claim a found report. If the tool replies NEEDS_ANSWER, ask for the hidden detail (what was inside the wallet, how many keys, a distinctive mark) and then call it again with their answer. Never guess or try several answers yourself.
+- After a claim, say in one sentence whether it was verified (they can now connect through TRACEIT's relay chat) or did not match. Never promise the item is recovered.
 - Explain required information simply, following the STYLE rules above.
 
 SAFETY RULES (never break these):
@@ -314,6 +328,46 @@ function toolDefinitions() {
     {
       type: 'function',
       function: {
+        name: 'list_my_matches',
+        description: 'List the matches this user is part of (their report paired with the other side), newest first, with match ids, status, confidence and the other report summarised. Use when the user asks if their item has been found or about their matches.',
+        parameters: {
+          type: 'object',
+          properties: {},
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'get_match',
+        description: 'Show one match in detail by its match id: both sides of the report (redacted), confidence and signals. The user must be part of the match.',
+        parameters: {
+          type: 'object',
+          properties: {
+            matchId: { type: 'string', description: 'The match id from list_my_matches or a notification.' },
+          },
+          required: ['matchId'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'claim_match',
+        description: 'Submit a claim on a match for the user who lost the item. Pass the hidden detail (what was inside, distinctive marks) when the finder recorded one. Returns verified or mismatch. Never call it repeatedly to guess answers.',
+        parameters: {
+          type: 'object',
+          properties: {
+            matchId: { type: 'string', description: 'The match id being claimed.' },
+            answer: { type: 'string', description: 'The hidden detail the user gave (contents, number of keys, distinctive mark). Leave out when the finder recorded none.' },
+          },
+          required: ['matchId'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
         name: 'create_lost_report',
         description: 'Create a LOST item report in Firestore for the current user. Call this after you have collected: category, description, date lost, and location.',
         parameters: {
@@ -372,6 +426,12 @@ async function executeTool(toolCall, uid, options = {}) {
       return reportTools.listMyReports(args, uid);
     case 'get_report':
       return reportTools.getReport(args, uid);
+    case 'list_my_matches':
+      return matchTools.listMyMatches(args, uid);
+    case 'get_match':
+      return matchTools.getMatch(args, uid);
+    case 'claim_match':
+      return matchTools.claimMatch(args, uid);
     case 'create_lost_report':
       return toolCreateLostReport(args, uid, options);
     case 'create_found_report':

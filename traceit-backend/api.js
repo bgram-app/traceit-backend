@@ -67,40 +67,15 @@ async function requireAdmin(uid) {
 // ---------------------------------------------------------------------------
 // SHARED VIEW HELPERS
 // ---------------------------------------------------------------------------
+// redactNumbers / safeReportView live in matching/matchView.js so the AI
+// assistant's match tools apply exactly the same privacy rules as this API.
+// They are re-exported below for existing callers and tests.
+const { redactNumbers, safeReportView, createMatchView } = require('./matching/matchView');
+const { createClaimService } = require('./matching/claimService');
 
-/**
- * Strip sensitive tokens from free text. We never return identifiers (they
- * are only stored as hashes), but users sometimes type numbers inside
- * descriptions - hide those too when showing a report to the other side.
- */
-function redactNumbers(text) {
-  return String(text || '')
-    .replace(/\b[A-Z]{1,4}[- ]?\d{4,}[A-Z0-9]*\b/gi, '•••••')
-    .replace(/\b\d{6,}\b/g, '•••••');
-}
-
-/**
- * A report view safe to show to the OTHER participant: no userId of the
- * counterpart, no identifier hashes (useless anyway), numbers redacted.
- */
-function safeReportView(report, viewerUid) {
-  const isOwner = report.userId === viewerUid;
-  return {
-    reportId: report.id,
-    type: report.type,
-    category: report.category,
-    description: isOwner ? report.description : redactNumbers(report.description),
-    characteristics: isOwner ? report.characteristics : redactNumbers(report.characteristics),
-    location: report.location,
-    dateLost: report.dateLost || null,
-    dateFound: report.dateFound || null,
-    status: report.status,
-    hasPhoto: Boolean(report.photoPublicId),
-    hasHiddenVerification: Boolean(report.verificationAnswerHash),
-    // The owner sees their own id so the UI can highlight "this is yours".
-    isMine: isOwner,
-  };
-}
+// Shared instances: one privacy view, one set of claim rules.
+const matchView = createMatchView({ firestore });
+const claimService = createClaimService({ firestore, notify: notifyUser, serverTimestamp });
 
 // ---------------------------------------------------------------------------
 // AI CHAT (the TRACEIT assistant)
@@ -178,35 +153,11 @@ async function handleGetMatchDetails(data, uid) {
   const matchId = data && data.matchId;
   if (!matchId) invalid('Missing match id.');
 
-  const matchSnap = await firestore.collection('matches').doc(matchId).get();
-  if (!matchSnap.exists) notFound('Match not found.');
-  const match = { id: matchSnap.id, ...matchSnap.data() };
-
-  // Authorization: only participants or admins may view a match.
+  // Admins may view any match; everyone else must be a participant (the
+  // check lives in the shared view so the assistant's tool is identical).
   const profile = await getUserProfile(uid);
-  const isAdmin = profile && profile.role === 'admin';
-  if (!isAdmin && !(match.participantIds || []).includes(uid)) {
-    deny('You cannot view this match.');
-  }
-
-  // Load both reports and strip sensitive tokens from free text.
-  const [lostSnap, foundSnap] = await Promise.all([
-    firestore.collection('lostItems').doc(match.lostItemId).get(),
-    firestore.collection('foundItems').doc(match.foundItemId).get(),
-  ]);
-  const lost = lostSnap.exists ? lostSnap.data() : null;
-  const found = foundSnap.exists ? foundSnap.data() : null;
-
-  return {
-    matchId,
-    confidence: match.confidence,
-    matchStatus: match.status,
-    signals: match.signals || [],
-    matchType: match.matchType || 'description',
-    // Redact anything that looks like a document/device number.
-    lost: lost ? safeReportView(lost, uid) : null,
-    found: found ? safeReportView(found, uid) : null,
-  };
+  const isAdmin = Boolean(profile && profile.role === 'admin');
+  return matchView.loadMatchDetails(matchId, uid, { isAdmin });
 }
 
 /**
@@ -230,64 +181,7 @@ async function handleSubmitVerificationClaim(data, uid) {
     throwFriendly(error, 'Too many verification attempts. Please wait a moment.', { uid });
   }
 
-  const matchSnap = await firestore.collection('matches').doc(matchId).get();
-  if (!matchSnap.exists) notFound('Match not found.');
-  const match = matchSnap.data();
-  if (!(match.participantIds || []).includes(uid)) {
-    deny('You cannot verify this match.');
-  }
-
-  // The hidden answer lives on the FOUND report.
-  const foundSnap = await firestore.collection('foundItems').doc(match.foundItemId).get();
-  if (!foundSnap.exists) notFound('Found item report not found.');
-  const foundItem = foundSnap.data();
-
-  // Decide the result.
-  let result;
-  if (foundItem.verificationAnswerHash) {
-    // Compare by hash - the plaintext answer never touches the database.
-    const ok = identifierMatches(answer, foundItem.verificationAnswerHash);
-    result = ok ? 'verified' : 'mismatch';
-  } else {
-    // No hidden details were provided by the finder - accept the claim
-    // and let the humans talk via the relay. This is an MVP compromise.
-    result = 'verified';
-  }
-
-  // Record the attempt (for audit and dispute handling).
-  // We store only the HASH of the answer - never the answer itself.
-  await firestore.collection('verificationRequests').add({
-    matchId,
-    claimantId: uid,
-    answerHash: foundItem.verificationAnswerHash ? secureHash(answer) : null,
-    result,
-    createdAt: serverTimestamp(),
-  });
-
-  if (result === 'verified') {
-    await firestore.collection('matches').doc(matchId).update({
-      status: 'verified',
-      verifiedAt: serverTimestamp(),
-      verifiedBy: uid,
-    });
-    // Tell the finder someone credible is claiming the item.
-    const lostSnap = await firestore.collection('lostItems').doc(match.lostItemId).get();
-    if (lostSnap.exists) {
-      await notifyUser(foundItem.userId, 'verification', '🛡️ A claim has been verified',
-        'The owner verified their claim on an item you found. You can now connect with them.',
-        { matchId });
-    }
-    return { result: 'verified', message: 'Your claim has been verified. You can now connect with the finder.' };
-  }
-
-  // Mismatch: do NOT open the connection. The finder is warned.
-  await notifyUser(foundItem.userId, 'verification', '⚠️ Someone tried to claim your find',
-    'Someone claimed an item you found, but their answer did not match your hidden details. No contact details were shared.',
-    { matchId });
-  return {
-    result: 'mismatch',
-    message: 'Your answer did not match the finder\'s hidden details. Contact the TRACEIT team if you believe this is a mistake.',
-  };
+  return claimService.submitClaim({ matchId, answer, uid });
 }
 
 // ---------------------------------------------------------------------------
